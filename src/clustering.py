@@ -78,10 +78,15 @@ def load_preprocessed(path: Path = PREPROCESSED_PATH) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
-def scale_features(df: pd.DataFrame) -> tuple[np.ndarray, StandardScaler]:
-    """Fit a StandardScaler on the 14 features and persist the matrix and scaler."""
+def scale_features(
+    df: pd.DataFrame, fit_mask: np.ndarray | None = None
+) -> tuple[np.ndarray, StandardScaler]:
+    """Fit a StandardScaler on the 14 features (optionally on a subset) and persist."""
     scaler = StandardScaler()
-    X = scaler.fit_transform(df[FEATURES].to_numpy(dtype=float))
+    raw_X = df[FEATURES].to_numpy(dtype=float)
+    fit_X = raw_X[fit_mask] if fit_mask is not None and fit_mask.any() else raw_X
+    scaler.fit(fit_X)
+    X = scaler.transform(raw_X)
 
     X_SCALED_PATH.parent.mkdir(parents=True, exist_ok=True)
     SCALER_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -124,10 +129,12 @@ def top_features_per_cluster(
     return summary
 
 
-def fit_pca(X: np.ndarray) -> tuple[PCA, np.ndarray]:
+def fit_pca(X: np.ndarray, fit_mask: np.ndarray | None = None) -> tuple[PCA, np.ndarray]:
     """Project the scaled matrix to two principal components."""
     pca = PCA(n_components=2, random_state=RANDOM_STATE)
-    coords = pca.fit_transform(X)
+    fit_X = X[fit_mask] if fit_mask is not None and fit_mask.any() else X
+    pca.fit(fit_X)
+    coords = pca.transform(X)
     variance = float(pca.explained_variance_ratio_.sum()) * 100
     logger.info("PCA explains %.1f%% of variance in 2 components", variance)
     return pca, coords
@@ -162,20 +169,28 @@ def run_clustering(
     Returns:
         The processed dataset, also saved to ``PROCESSED_PATH``.
     """
-    X, _ = scale_features(df)
+    fit_mask: np.ndarray | None = None
+    if "has_advanced_stats" in df.columns:
+        mask = df["has_advanced_stats"].fillna(True).to_numpy(dtype=bool)
+        if int(mask.sum()) >= n_clusters:
+            fit_mask = mask
+
+    X, _ = scale_features(df, fit_mask=fit_mask)
+    X_fit = X[fit_mask] if fit_mask is not None else X
 
     print("\n=== K sweep ===")
-    evaluate_k(X, k_range)
+    evaluate_k(X_fit, k_range)
 
     print(f"\n=== Final model: k={n_clusters} ===")
-    model = fit_kmeans(X, n_clusters)
-    sizes = np.bincount(model.labels_, minlength=n_clusters)
+    model = fit_kmeans(X_fit, n_clusters)
+    labels = model.predict(X)
+    sizes = np.bincount(labels, minlength=n_clusters)
     for cluster_id, features in top_features_per_cluster(model).items():
         described = ", ".join(f"{name} (z={z:+.2f})" for name, z in features)
         print(f"cluster {cluster_id} (n={sizes[cluster_id]}): {described}")
 
-    _, coords = fit_pca(X)
-    out = build_processed_frame(df, model.labels_, coords)
+    _, coords = fit_pca(X, fit_mask=fit_mask)
+    out = build_processed_frame(df, labels, coords)
 
     PROCESSED_PATH.parent.mkdir(parents=True, exist_ok=True)
     out.to_parquet(PROCESSED_PATH, index=False)

@@ -10,10 +10,13 @@ from src.similarity import load_engine
 
 def test_real_dataset_engine_loads() -> None:
     engine = load_engine()
-    assert len(engine.df) >= 1400
+    assert len(engine.df) >= 2700
     assert set(engine.get_leagues()) == {
         "Bundesliga",
+        "Championship",
         "La Liga",
+        "League One",
+        "League Two",
         "Ligue 1",
         "Premier League",
         "Serie A",

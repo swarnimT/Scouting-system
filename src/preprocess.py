@@ -28,6 +28,7 @@ if not RAW_PATH.exists():
         RAW_PATH = LEGACY_RAW
 
 TM_PATH: Path = PROJECT_ROOT / "data" / "raw" / "players.csv"
+LOCAL_RAW_PATH: Path = PROJECT_ROOT / "data" / "raw" / "local_leagues_2024_2025.csv"
 PREPROCESSED_PATH: Path = PROJECT_ROOT / "data" / "processed" / "players_preprocessed.parquet"
 
 MIN_90S: float = 10.0
@@ -128,8 +129,16 @@ def clean_league(comp: str) -> str:
 
 
 def primary_position(pos: pd.Series) -> pd.Series:
-    """Reduce multi-position strings such as 'MF,FW' to the first position."""
-    return pos.fillna("").astype(str).str.split(",").str[0].str.strip().str.upper()
+    """Reduce multi-position strings such as 'MF,FW' or 'MFFW' to the first 2-letter position."""
+    return (
+        pos.fillna("")
+        .astype(str)
+        .str.split(",")
+        .str[0]
+        .str.strip()
+        .str.upper()
+        .str[:2]
+    )
 
 
 def parse_age(age: pd.Series) -> pd.Series:
@@ -146,9 +155,13 @@ def load_raw(path: Path = RAW_PATH) -> pd.DataFrame:
     return df
 
 
-def validate_columns(df: pd.DataFrame) -> None:
+CORE_REQUIRED_COLS: list[str] = ["Player", "Pos", "Squad", "Comp", "Age", "90s", "Gls", "Ast"]
+
+
+def validate_columns(df: pd.DataFrame, allow_partial: bool = False) -> None:
     """Check that every required column exists."""
-    missing = [col for col in REQUIRED_COLS if col not in df.columns]
+    required = CORE_REQUIRED_COLS if allow_partial else REQUIRED_COLS
+    missing = [col for col in required if col not in df.columns]
     if missing:
         raise ValueError(f"Raw CSV is missing required columns: {missing}")
 
@@ -169,14 +182,17 @@ def clean_rows(raw: pd.DataFrame) -> pd.DataFrame:
     # Clean country prefix from Comp (e.g. 'eng Premier League' -> 'Premier League')
     df["Comp"] = df["Comp"].map(clean_league)
 
-    # Coerce numeric columns
-    counting_to_coerce = ["90s", *COUNTING_COLS]
+    # Coerce numeric columns (preserve NaN for columns absent in partial/local datasets)
+    df["90s"] = pd.to_numeric(df["90s"], errors="coerce").fillna(0.0)
+    for col in COUNTING_COLS:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+        else:
+            df[col] = np.nan
+
     for opt in EXTRA_SOURCES:
         if opt in df.columns:
-            counting_to_coerce.append(opt)
-
-    for col in counting_to_coerce:
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+            df[opt] = pd.to_numeric(df[opt], errors="coerce").fillna(0.0)
     return df
 
 
@@ -194,17 +210,20 @@ def consolidate_players(df: pd.DataFrame) -> pd.DataFrame:
         if opt in df.columns:
             numeric_cols.append(opt)
 
-    totals = df.groupby(key, sort=False)[numeric_cols].sum()
+    totals = df.groupby(key, sort=False)[numeric_cols].sum(min_count=1)
     primary = df.drop_duplicates(subset=key, keep="first").set_index(key)[META_COLS]
     return primary.join(totals).reset_index()
 
 
 def add_per90_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Add the 14 per-90 features. Requires 90s > 0 for every row."""
+    """Add the 14 per-90 features. Missing source columns remain NaN for imputation."""
     df = df.copy()
     safe_90s = df["90s"].replace(0, np.nan)
     for source, feature in FEATURE_SOURCES.items():
-        df[feature] = (df[source] / safe_90s).fillna(0.0)
+        if source in df.columns:
+            df[feature] = df[source] / safe_90s
+        else:
+            df[feature] = np.nan
 
     # Optional extra metrics if present
     for source, feature in EXTRA_SOURCES.items():
@@ -213,6 +232,26 @@ def add_per90_features(df: pd.DataFrame) -> pd.DataFrame:
         else:
             df[feature] = 0.0
 
+    return df
+
+
+def impute_missing_per90_features(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Fill NaN per-90 features (e.g. from local leagues lacking advanced FBref stats)
+    with the within-position median from players with full advanced stats.
+    """
+    df = df.copy()
+    ref = df.loc[df["has_advanced_stats"]] if "has_advanced_stats" in df.columns else df
+    if ref.empty:
+        ref = df
+
+    pos_medians = ref.groupby("Pos")[FEATURES].median()
+    global_medians = ref[FEATURES].median().fillna(0.0)
+
+    for feature in FEATURES:
+        if df[feature].isna().any():
+            mapped = df["Pos"].map(pos_medians[feature]).fillna(global_medians[feature])
+            df[feature] = df[feature].fillna(mapped).fillna(0.0)
     return df
 
 
@@ -315,26 +354,50 @@ def finalize(df: pd.DataFrame) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def preprocess(path: Path = RAW_PATH) -> pd.DataFrame:
-    """
-    Run the full preprocessing pipeline:
-    clean -> consolidate transfers -> filter 90s >= 10.0 -> add per90 & percentiles -> finalize.
-    """
+def _prepare_source(path: Path, *, allow_partial: bool, has_advanced: bool) -> pd.DataFrame:
+    """Load, validate, clean, consolidate, and filter a single raw FBref CSV."""
     raw = load_raw(path)
-    validate_columns(raw)
+    validate_columns(raw, allow_partial=allow_partial)
     rows = clean_rows(raw)
-    logger.info("Club rows after removing goalkeepers and aggregate rows: %d", len(rows))
+    logger.info("Club rows from %s after removing GK & aggregate rows: %d", path.name, len(rows))
 
     players = consolidate_players(rows)
-    logger.info("Unique players after consolidating transfers: %d", len(players))
+    logger.info("Unique players from %s after consolidating transfers: %d", path.name, len(players))
 
-    # Apply 90s threshold on consolidated playing time
     players = players.loc[players["90s"] >= MIN_90S].copy()
-    logger.info("Players with at least %.1f 90s: %d", MIN_90S, len(players))
+    players["has_advanced_stats"] = has_advanced
+    logger.info("Players from %s with at least %.1f 90s: %d", path.name, MIN_90S, len(players))
+    return players
+
+
+def preprocess(
+    path: Path = RAW_PATH,
+    local_path: Path | None = LOCAL_RAW_PATH,
+) -> pd.DataFrame:
+    """
+    Run the full preprocessing pipeline:
+    clean -> consolidate transfers -> filter 90s >= 10.0 -> merge local leagues ->
+    add per90 & impute -> add percentiles -> finalize.
+    """
+    players = _prepare_source(path, allow_partial=False, has_advanced=True)
+
+    if local_path is not None and local_path.exists():
+        local_players = _prepare_source(local_path, allow_partial=True, has_advanced=False)
+        dedup_key = ["Player", "Born"] if "Born" in players.columns else ["Player"]
+        existing_keys = set(players[dedup_key].itertuples(index=False, name=None))
+        local_mask = [
+            k not in existing_keys
+            for k in local_players[dedup_key].itertuples(index=False, name=None)
+        ]
+        local_players = local_players.loc[local_mask].copy()
+        logger.info("Local-league players added (after Big-5 dedup): %d", len(local_players))
+        players = pd.concat([players, local_players], ignore_index=True)
+
     if players.empty:
         raise ValueError(f"No players left after filtering with 90s >= {MIN_90S}.")
 
     players = add_per90_features(players)
+    players = impute_missing_per90_features(players)
     players = add_within_position_percentiles(players)
     return finalize(players)
 
