@@ -270,6 +270,18 @@ class SimilarityEngine:
         output_cols = REQUIRED_META_COLS + ["match_pct"] + extra_cols + METRIC_COLS
         return result[output_cols].reset_index(drop=True)
 
+    LEAGUE_ORDER: list[str] = [
+        "Premier League",
+        "La Liga",
+        "Bundesliga",
+        "Serie A",
+        "Ligue 1",
+        "Championship",
+        "League One",
+        "League Two",
+    ]
+
+
     # ------------------------------------------------------------------
     # Convenience helpers
     # ------------------------------------------------------------------
@@ -297,8 +309,10 @@ class SimilarityEngine:
         return sorted(self.df["player"].tolist())
 
     def get_leagues(self) -> list[str]:
-        """Distinct leagues present in the dataset."""
-        return sorted(self.df["league"].unique().tolist())
+        """Distinct leagues present in the dataset, ordered by competition tier."""
+        present = self.df["league"].dropna().unique().tolist()
+        rank = {name: i for i, name in enumerate(self.LEAGUE_ORDER)}
+        return sorted(present, key=lambda lg: (rank.get(lg, len(self.LEAGUE_ORDER)), lg))
 
     def get_positions(self) -> list[str]:
         """Distinct positions present in the dataset."""
