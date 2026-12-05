@@ -4,7 +4,7 @@
 
 # SCOUTIX — European Football Scout AI
 
-**Next-Generation AI & Unsupervised Machine Learning Scouting System across Europe's Big 5 Leagues**
+**Next-Generation AI & Unsupervised Machine Learning Scouting System across Europe's Big 5 Leagues & English EFL Divisions**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.14-3776AB?logo=python&logoColor=white)](https://python.org)
 [![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://scoutix.streamlit.app/)
@@ -29,12 +29,12 @@ Explore the live SCOUTIX scouting platform deployed on Streamlit Community Cloud
 
 ## 📌 Overview
 
-**SCOUTIX** is an advanced AI-driven football scouting platform designed to identify tactically similar players across Europe's top 5 leagues (**Premier League, La Liga, Serie A, Bundesliga, and Ligue 1**). 
+**SCOUTIX** is an advanced AI-driven football scouting platform designed to identify tactically similar players across **8 European & English competitions** (**Premier League, La Liga, Bundesliga, Serie A, Ligue 1, Championship, League One, and League Two** — **2,712 outfield players** with $\ge 10.0$ 90s).
 
 By uniting comprehensive per-90 rate metrics from **FBref (2024–2025 season)** with player valuations, photos, and physical profiles from **Transfermarkt**, SCOUTIX enables sporting directors, scouts, and data analysts to:
-- Find tactical replacements for outgoing stars or aging squad members.
-- Discover undervalued U-23 talent across alternative European leagues.
-- Filter players dynamically by age cap, league combinations, position lock, and club exclusion.
+- Find tactical replacements for outgoing stars or aging squad members across both top-flight and EFL tiers.
+- Discover undervalued U-23 talent in the **Championship, League One, and League Two** or across Big 5 leagues.
+- Filter players dynamically by competition tier, age cap, position lock, and club exclusion.
 - Compare profiles through multi-metric head-to-head heatmaps, polar radar charts, and 2D tactical archetype maps.
 
 ---
@@ -44,21 +44,22 @@ By uniting comprehensive per-90 rate metrics from **FBref (2024–2025 season)**
 ```
  Raw FBref Stats (2024–2025)           Transfermarkt Players Database
   [players_data-2024_2025.csv]                  [players.csv]
+  [local_leagues_2024_2025.csv]                       │
               │                                       │
               └───────────────────┬───────────────────┘
                                   ▼
                          src/preprocess.py
-               • Clean country prefixes ('eng ', 'es ')
-               • Consolidate 152 mid-season transfers
-               • Filter outfield players (Min. 10.0 90s)
+               • Clean prefixes & normalize multi-positions (e.g. 'MFFW' -> 'MF')
+               • Consolidate mid-season transfers & dedup Big 5 vs. EFL
+               • Filter outfield players (Min. 10.0 90s -> 2,712 players)
+               • Within-position median imputation for EFL advanced metrics
                • Two-tier Transfermarkt enrichment (bio + € valuation)
                • Compute 14 per-90 metrics & position percentiles
                                   │
                                   ▼
                          src/clustering.py
-               • StandardScaler normalization
-               • KMeans clustering (k=6 tactical archetypes)
-               • 2D PCA projection (66.6% explained variance)
+               • Fit StandardScaler, KMeans (k=6), & 2D PCA on Big 5 anchor
+               • Transform & project all 2,712 players (66.6% PCA variance)
                                   │
                                   ▼
               data/processed/players_processed.parquet
@@ -68,7 +69,7 @@ By uniting comprehensive per-90 rate metrics from **FBref (2024–2025 season)**
 src/similarity.py                                     app/visuals.py
  • Pairwise Cosine Similarity matrix                   • Plotly Polar Radar Chart
  • 0–100% normalized match score                       • 2D PCA Tactical Archetype Map
- • Multi-constraint filtering engine                   • Highlighting target & matches
+ • Tier-ordered league & multi-constraint filters      • Highlighting target & matches
        │                                                     │
        └──────────────────────────┬──────────────────────────┘
                                   ▼
@@ -92,12 +93,13 @@ scouting system/
 ├── data/
 │   ├── raw/                            # Raw data inputs (git-ignored)
 │   │   ├── players_data-2024_2025.csv  # 2024–2025 FBref Big 5 dataset
+│   │   ├── local_leagues_2024_2025.csv # 2024–2025 EFL Championship, League One & Two
 │   │   └── players.csv                 # Transfermarkt global database
 │   ├── processed/                      # Intermediate & final datasets (git-ignored)
 │   │   ├── players_preprocessed.parquet
 │   │   ├── players_processed.parquet
 │   │   └── X_scaled.npy
-│   ├── players_processed.parquet       # Engine-ready dataset (1,460 players)
+│   ├── players_processed.parquet       # Engine-ready dataset (2,712 players)
 │   └── README_data.md                  # Data contract specification
 ├── models/
 │   └── scaler.joblib                   # Fitted StandardScaler model
@@ -113,7 +115,7 @@ scouting system/
 ├── tests/
 │   ├── __init__.py
 │   ├── conftest.py                     # Synthetic data fixtures for testing
-│   ├── test_similarity.py              # 30 unit tests for similarity engine
+│   ├── test_similarity.py              # 31 unit tests for similarity engine
 │   ├── test_visuals.py                 # 3 unit tests for Plotly visualizations
 │   └── test_real_data.py               # 3 integration tests on real European data
 ├── .github/
@@ -192,6 +194,8 @@ To capture playing style rather than playing volume, all metrics are normalized 
 | **`aerials_won_per90`** | `Won` | Aerial Duel Dominance |
 | **`touches_att_pen_per90`** | `Att Pen` | Penalty Box Occupation |
 
+> **Local Leagues Coverage (EFL):** `local_leagues_2024_2025.csv` (Championship, League One, League Two) tracks playing time, `Gls`, and `Ast`. For the 12 advanced FBref metrics not present in the EFL export, `src/preprocess.py` imputes the Big 5 within-position median (while keeping `G_per90` and `Ast_per90` exact), and `src/clustering.py` anchors `StandardScaler`, `KMeans`, and `PCA` on Big 5 players (`has_advanced_stats == True`).
+
 ### 2. Vector Similarity Engine
 - **Algorithm:** Pairwise **Cosine Similarity** over the 14 standardized features.
 - **Why Cosine Similarity?** Cosine similarity evaluates the angle between high-dimensional style vectors rather than magnitude, ensuring that stylistic shape is matched independently of raw team possession dominance.
@@ -225,9 +229,9 @@ py -m pytest tests/ -v --cov=src --cov=app --cov-report=term-missing
 
 | Test Module | Coverage Scope | Tests | Status |
 | :--- | :--- | :---: | :---: |
-| **`test_similarity.py`** | Matrix symmetry, range $[0, 100]$, self-exclusion, all filters, schema validation | 30 | ✅ PASSED |
+| **`test_similarity.py`** | Matrix symmetry, range $[0, 100]$, self-exclusion, all filters, schema validation | 31 | ✅ PASSED |
 | **`test_visuals.py`** | Polar radar chart generation & 2D PCA cluster map rendering | 3 | ✅ PASSED |
-| **`test_real_data.py`** | Integration with live 2024–2025 European dataset and Transfermarkt valuations | 3 | ✅ PASSED |
+| **`test_real_data.py`** | Integration with live 2024–2025 Big 5 + EFL dataset (8 leagues) and Transfermarkt valuations | 2 | ✅ PASSED |
 | **Total** | Full end-to-end pipeline verification | **36** | **✅ 100% PASS** |
 
 ---
